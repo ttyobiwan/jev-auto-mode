@@ -22,7 +22,7 @@ afterEach(() => {
 	warning.mockRestore();
 });
 
-async function setup() {
+async function setup(options: Record<string, unknown> = {}) {
 	const commands: CommandDefinition[] = [];
 	const notices: Array<{ text: string; resume: boolean }> = [];
 	const events: unknown[] = [];
@@ -30,7 +30,8 @@ async function setup() {
 	const hooks = new Map<string, (event: PermissionEvaluation) => Promise<void>>();
 	let rpc: Record<string, (input: { sessionID: string }) => Promise<{ enabled: boolean }>> = {};
 	const context = {
-		options: {},
+		options,
+		generate: { text: async () => ({ text: '{"concern": false, "reason": "test"}' }) },
 		location: { directory: "/project", project: { directory: "/project" } },
 		command: { transform: async (callback: (editor: CommandEditor) => void) => callback({ add: (command) => commands.push(command) }) },
 		session: {
@@ -100,4 +101,16 @@ test("with credentials the registered hook preserves explicit denials", async ()
 	await hooks.get("evaluate")!(event);
 	expect(event.effect).toBe("deny");
 	expect(event.message).toBe("configured denial");
+});
+
+test("a malformed reviewModel option is reported and disables the review", async () => {
+	process.env.TYPESAFE_API_KEY = "test-key";
+	await setup({ reviewModel: "claude" });
+	expect(warning).toHaveBeenCalledWith('jev-auto-mode: reviewModel "claude" is not providerID/modelID; uncertain asks go to the human without review');
+});
+
+test("a valid reviewModel option is accepted without a warning", async () => {
+	process.env.TYPESAFE_API_KEY = "test-key";
+	await setup({ reviewModel: "provider/reasoner#high" });
+	expect(warning).not.toHaveBeenCalled();
 });

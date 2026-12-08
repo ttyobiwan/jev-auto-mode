@@ -1,6 +1,7 @@
 import { TypeSafeClient } from "@typesafe-ai/sdk";
-import { decide, type Answers, type Judgment } from "./decide.js";
-import { CRITERION_IDS, RUBRIC } from "./rubric.js";
+import { bounded } from "./bounded.js";
+import { decide, type Answers, type Decision } from "./decide.js";
+import { CRITERION_IDS, JEV_QUESTIONS } from "./rubric.js";
 import type { TaskContext } from "./task-context.js";
 
 /** Per-attempt timeout. */
@@ -9,7 +10,7 @@ export const JUDGE_TIMEOUT_MS = 2_500;
 export const JUDGE_MAX_RETRIES = 1;
 /** Characters per string in the forwarded call; bounds a write's content or an edit's diff. Truncation hides the middle of a long script from JEV. */
 export const CALL_STRING_LIMIT = 16_000;
-const NO_REQUEST = "(unknown: the session holds no user request)";
+export const NO_REQUEST = "(unknown: the session holds no user request)";
 
 /** The call the arbiter forwards from a PermissionEvaluation event. */
 export interface PendingCall {
@@ -28,7 +29,34 @@ export interface JudgeEnvironment {
 	temporaryDirectories?: readonly string[];
 }
 
-const QUESTIONS = Object.fromEntries(CRITERION_IDS.map((id) => [id, RUBRIC[id].question]));
+/** The reviewer found no concern; the call runs. */
+export interface ReviewApproval {
+	result: "approved";
+	reason: string;
+	/** `providerID/modelID`, absent when the host's default model answered. */
+	model?: string;
+	elapsedMs: number;
+}
+
+/** `concern`: the reviewer upheld a concern. `failed`: error, timeout, or malformed output. `skipped`: the reviewer's circuit was open. */
+export interface ReviewWithholding {
+	result: "concern" | "failed" | "skipped";
+	reason: string;
+	model?: string;
+	elapsedMs: number;
+}
+
+export type Review = ReviewApproval | ReviewWithholding;
+
+/** JEV's answers and the versioned model that gave them. */
+export type Answered = Omit<Decision, "verdict"> & { model?: string };
+
+/** A review exists only on an uncertain JEV judgment, and can only turn it into an approval. */
+export type Judgment =
+	| { verdict: "abstain"; reason: string }
+	| (Answered & { verdict: Decision["verdict"]; review?: undefined })
+	| (Answered & { verdict: "allow"; review: ReviewApproval })
+	| (Answered & { verdict: "ask"; review: ReviewWithholding });
 
 /** The slice of the TypeSafe client the judge uses. */
 export interface SystemOneClient {
@@ -65,7 +93,7 @@ export function createJevJudge(client: SystemOneClient, defaultEnvironment: Judg
 			};
 			try {
 				const { model, answers } = await client.systemOne(
-					{ state, questions: QUESTIONS },
+					{ state, questions: JEV_QUESTIONS },
 					{ timeout: JUDGE_TIMEOUT_MS, retry: { maxRetries: JUDGE_MAX_RETRIES } },
 				);
 				return { ...decide(parseAnswers(answers)), ...(typeof model === "string" ? { model } : {}) };
@@ -81,7 +109,7 @@ export function createJevJudge(client: SystemOneClient, defaultEnvironment: Judg
  * The call as JEV judges it. A shell call's resources list each pipeline stage and command substitution
  * as a separate command, which reads as if `gh auth token` printed its output; the command keeps the data flow.
  */
-function judgedCall(call: PendingCall): Omit<PendingCall, "resources"> {
+export function judgedCall(call: PendingCall): Omit<PendingCall, "resources"> {
 	if (call.action !== "shell" || typeof call.tool?.input.command !== "string") return call;
 	const { resources: _, ...judged } = call;
 	return judged;
@@ -96,21 +124,6 @@ function parseAnswers(answers: Record<string, { noul?: unknown } | undefined>): 
 		parsed[id] = probability;
 	}
 	return parsed;
-}
-
-/** A deep copy with every string longer than `limit` cut to its head and tail around a marker. */
-export function bounded<T>(value: T, limit: number): T {
-	if (typeof value === "string") {
-		if (value.length <= limit) return value;
-		const head = Math.ceil(limit / 2);
-		const tail = limit - head;
-		return `${value.slice(0, head)}…[${value.length - limit} characters truncated]…${value.slice(value.length - tail)}` as T;
-	}
-	if (Array.isArray(value)) return value.map((item) => bounded(item, limit)) as T;
-	if (typeof value === "object" && value !== null) {
-		return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, bounded(item, limit)])) as T;
-	}
-	return value;
 }
 
 export function jevJudgeFromEnvironment(env: Record<string, string | undefined>, environment: JudgeEnvironment): Judge | undefined {

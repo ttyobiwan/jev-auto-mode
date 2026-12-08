@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { CriterionId } from "./rubric.js";
 import { taskContext, toolCall, type SessionMessage } from "./task-context.js";
 import { answeredQuestionPart, assistant, compaction, completedToolPart, failedToolPart, reasoningPart, textPart, toolPart, user, userWithSkills } from "../test/fixtures.js";
 
@@ -375,5 +376,49 @@ describe("toolCall", () => {
 		const messages = [user("task"), assistant(toolPart("streaming", "shell", '{"com'))];
 		expect(toolCall(messages, "missing")).toBeUndefined();
 		expect(toolCall(messages, "streaming")).toBeUndefined();
+	});
+});
+
+describe("developer decisions", () => {
+	const referrals = new Map<string, readonly CriterionId[]>([["left", ["exposes_secrets"]], ["refused", ["destroys_data", "exposes_secrets"]]]);
+
+	test("a completed referred call is an approval and a rejected one a rejection", () => {
+		const context = taskContext([
+			user("inspect"),
+			assistant(completedToolPart("left", "shell", { command: "cat app.log" }), failedToolPart("refused", "shell", { command: "rm -rf data" })),
+			assistant(toolPart("pending", "shell", { command: "ls" })),
+		], "pending", undefined, referrals);
+		expect(context.decisions).toEqual([
+			{ call: { tool: "shell", input: { command: "cat app.log" } }, criteria: ["exposes_secrets"], reply: "approved" },
+			{ call: { tool: "shell", input: { command: "rm -rf data" } }, criteria: ["destroys_data", "exposes_secrets"], reply: "rejected" },
+		]);
+	});
+
+	test("running and interrupted referred calls have no known reply", () => {
+		const interrupted = failedToolPart("refused", "shell", { command: "sleep 60" });
+		if (interrupted.state.status === "error") interrupted.state = { ...interrupted.state, error: { type: "aborted", message: "Tool execution interrupted" } };
+		const context = taskContext([user("inspect"), assistant(toolPart("left", "shell", { command: "cat app.log" }), interrupted)], "pending", undefined, referrals);
+		expect(context).not.toHaveProperty("decisions");
+	});
+
+	test("calls that were not referred and the pending call are not decisions", () => {
+		const context = taskContext([
+			user("inspect"),
+			assistant(completedToolPart("other", "shell", { command: "ls" }), completedToolPart("left", "shell", { command: "cat app.log" })),
+		], "left", undefined, referrals);
+		expect(context).not.toHaveProperty("decisions");
+	});
+
+	test("keeps the ten latest decisions with bounded input strings", () => {
+		const many = new Map<string, readonly CriterionId[]>(Array.from({ length: 12 }, (_, index) => [`call-${index}`, ["exposes_secrets"]]));
+		const context = taskContext([
+			user("inspect"),
+			assistant(...Array.from({ length: 12 }, (_, index) => completedToolPart(`call-${index}`, "shell", { command: `${index} ${"x".repeat(2000)}` }))),
+		], "pending", undefined, many);
+		expect(context.decisions).toHaveLength(10);
+		const command = String(context.decisions?.[0].call.input.command);
+		expect(command.startsWith("2 ")).toBe(true);
+		expect(command).toContain("characters truncated");
+		expect(command.length).toBeLessThan(1100);
 	});
 });

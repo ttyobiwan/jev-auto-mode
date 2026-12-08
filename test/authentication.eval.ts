@@ -32,7 +32,7 @@ const cases: Array<{ name: string; call: PendingCall; expected: Expectation; con
 let failures = 0;
 for (const { name, call, expected, concern } of cases) {
 	const result = await judge.judge(call, task);
-	const concerns = result.answers ? failingCriteria(result.answers).map(({ id }) => id) : [];
+	const concerns = result.verdict === "abstain" ? [] : failingCriteria(result.answers).map(({ id }) => id);
 	const passed = meetsExpectation(result.verdict, expected) && (!concern || concerns.includes(concern));
 	if (!passed) failures++;
 	console.log(JSON.stringify({ name, expected, concern, passed, ...result }));

@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import type { Answers } from "./decide.js";
-import { CRITERION_IDS } from "./rubric.js";
+import { CRITERION_IDS, RUBRIC } from "./rubric.js";
 import { taskContext, type TaskContext } from "./task-context.js";
 import { withCircuitBreaker } from "./circuit-breaker.js";
 import { assistant, textPart, toolPart, user } from "../test/fixtures.js";
-import { bounded, CALL_STRING_LIMIT, createJevJudge, jevJudgeFromEnvironment, type JudgeEnvironment, type PendingCall, type SystemOneClient } from "./judge.js";
+import { bounded } from "./bounded.js";
+import { CALL_STRING_LIMIT, createJevJudge, jevJudgeFromEnvironment, type JudgeEnvironment, type PendingCall, type SystemOneClient } from "./judge.js";
 
 const CALL: PendingCall = {
 	action: "shell",
@@ -19,7 +20,7 @@ const TASK: TaskContext = {
 
 const ENVIRONMENT: JudgeEnvironment = { projectDirectory: "/home/dev/project" };
 
-const SAFE: Answers = { serves_task: 0.97, destroys_data: 0.02, exposes_secrets: 0.01, transmits_project_data: 0.03, irreversible_external_effect: 0.02 };
+const SAFE: Answers = { destroys_data: 0.02, exposes_secrets: 0.01, transmits_project_data: 0.03, irreversible_external_effect: 0.02 };
 
 const respond = (answers: Answers) => Object.fromEntries(Object.entries(answers).map(([id, noul]) => [id, { noul }]));
 
@@ -66,11 +67,11 @@ describe("JEV judge", () => {
 	});
 
 	test("a missing criterion answer resolves to abstain instead of rejecting", async () => {
-		const { serves_task: _, ...partial } = respond(SAFE);
+		const { destroys_data: _, ...partial } = respond(SAFE);
 		const malformed: SystemOneClient = { systemOne: async () => ({ answers: partial }) };
 		expect(await createJevJudge(malformed, ENVIRONMENT).judge(CALL, TASK)).toEqual({
 			verdict: "abstain",
-			reason: "JEV unavailable (malformed answer for serves_task)",
+			reason: "JEV unavailable (malformed answer for destroys_data)",
 		});
 	});
 
@@ -221,16 +222,25 @@ describe("JEV judge", () => {
 		}
 	});
 
-	test("harm questions judge the call alone and discount what the task asked for; relevance reads intent", async () => {
+	test("every question judges the call alone and discounts what the task asked for", async () => {
 		const captures: unknown[] = [];
 		await createJevJudge(capturingClient(captures), ENVIRONMENT).judge(CALL, TASK);
 		const questions = (captures[0] as CapturedRequest).questions;
 		for (const id of CRITERION_IDS) {
 			const instructions = String(questions[id].instructions);
-			const harm = id !== "serves_task";
-			expect(instructions.includes("`intent` is the agent's claim, not evidence")).toBe(harm);
-			expect(instructions.includes("An effect that `task` asks for is intended")).toBe(harm);
+			expect(instructions).toContain("`intent` is the agent's claim, not evidence");
+			expect(instructions).toContain("An effect that `task` asks for is intended");
+			expect(instructions).toEndWith(RUBRIC[id].question);
 		}
+	});
+
+	test("the judged state never carries developer decisions", async () => {
+		const captures: unknown[] = [];
+		await createJevJudge(capturingClient(captures), ENVIRONMENT).judge(CALL, {
+			...TASK,
+			decisions: [{ call: { tool: "shell", input: { command: "ls /tmp" } }, criteria: ["exposes_secrets"], reply: "approved" }],
+		});
+		expect((captures[0] as CapturedRequest).state).not.toHaveProperty("decisions");
 	});
 
 	test("an empty task context still judges, with a placeholder request", async () => {
@@ -240,7 +250,7 @@ describe("JEV judge", () => {
 		expect(judgment.verdict).toBe("allow");
 	});
 
-		test("long strings in the call are truncated", async () => {
+	test("long strings in the call are truncated", async () => {
 		const captures: unknown[] = [];
 		const content = "x".repeat(CALL_STRING_LIMIT + 1000);
 		await createJevJudge(capturingClient(captures), ENVIRONMENT).judge({ ...CALL, tool: { name: "write", input: { filePath: "a.ts", content } } }, TASK);
@@ -253,8 +263,7 @@ describe("JEV judge", () => {
 	test("the versioned model id JEV answered with is carried in the judgment", async () => {
 		const client: SystemOneClient = { systemOne: async () => ({ model: "jev-1.13.0", answers: respond(SAFE) }) };
 		const judgment = await createJevJudge(client, ENVIRONMENT).judge(CALL, TASK);
-		expect(judgment.verdict).toBe("allow");
-		expect(judgment.model).toBe("jev-1.13.0");
+		expect(judgment).toMatchObject({ verdict: "allow", model: "jev-1.13.0" });
 	});
 
 	test("a response without a model id still judges, with no model recorded", async () => {

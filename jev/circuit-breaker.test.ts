@@ -1,12 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { COOLDOWN_MS, FAILURE_LIMIT, withCircuitBreaker } from "./circuit-breaker.js";
-import type { Judgment } from "./decide.js";
-import type { Judge, PendingCall } from "./judge.js";
+import type { Judge, Judgment, PendingCall } from "./judge.js";
 
 const CALL: PendingCall = { action: "shell", resources: ["ls"] };
 const CONTEXT = { requests: ["list files"], recentCalls: [] };
 const ABSTAIN: Judgment = { verdict: "abstain", reason: "JEV unavailable (503)" };
-const ALLOW: Judgment = { verdict: "allow", reason: "Auto-approved by JEV" };
+const ALLOW: Judgment = { verdict: "allow", reason: "Auto-approved by JEV", answers: { destroys_data: 0, exposes_secrets: 0, transmits_project_data: 0, irreversible_external_effect: 0 } };
 
 function harness(outcomes: Judgment[]) {
 	let clock = 0;

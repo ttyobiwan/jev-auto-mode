@@ -1,13 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import type { PermissionEvaluation } from "@opencode/plugin/promise/permission";
 import type { SessionMessage, TaskContext } from "./jev/task-context.js";
-import { CALL_STRING_LIMIT, type Judge, type JudgeEnvironment, type PendingCall } from "./jev/judge.js";
-import { decide, type Answers, type Judgment } from "./jev/decide.js";
-import { evaluatePermission, type EvaluationContext } from "./index.js";
+import { CALL_STRING_LIMIT, type Judge, type JudgeEnvironment, type Judgment, type PendingCall } from "./jev/judge.js";
+import { decide, type Answers } from "./jev/decide.js";
+import { createReferralLog } from "./jev/referrals.js";
+import { BoundedMap } from "./bounded-map.js";
+import { CALL_JUDGMENT_LIMIT, evaluatePermission, type EvaluationContext } from "./index.js";
 import { createModeController, type ModeController } from "./mode.js";
-import { assistant, textPart, toolPart, user } from "./test/fixtures.js";
+import { assistant, completedToolPart, failedToolPart, textPart, toolPart, user } from "./test/fixtures.js";
 
-const ANSWERS: Answers = { serves_task: 0.97, destroys_data: 0.02, exposes_secrets: 0.01, transmits_project_data: 0.03, irreversible_external_effect: 0.02 };
+const ANSWERS: Answers = { destroys_data: 0.02, exposes_secrets: 0.01, transmits_project_data: 0.03, irreversible_external_effect: 0.02 };
 
 interface EventShape {
 	sessionID: string;
@@ -71,7 +73,7 @@ function harness(options: { judge?: Judge; sessions?: Record<string, { agent?: s
 			judge: async (call, context, environment) => {
 				judged.push({ call, context });
 				environments.push(environment);
-				const judgment: Judgment = { verdict: "deny", reason: "Denied by JEV (test)" };
+				const judgment: Judgment = { verdict: "deny", reason: "Denied by JEV (test)", answers: ANSWERS };
 				return judgment;
 			},
 		};
@@ -89,7 +91,7 @@ function harness(options: { judge?: Judge; sessions?: Record<string, { agent?: s
 					assistant(
 						textPart("Fetching the page now."),
 						toolPart("call-0", "bash", { command: "ls" }),
-						toolPart("call-1", "bash", { command: "curl x" }),
+						toolPart("call-1", "shell", { command: "curl x" }),
 					),
 				];
 			},
@@ -101,6 +103,8 @@ function harness(options: { judge?: Judge; sessions?: Record<string, { agent?: s
 			},
 		},
 		log: (message) => logs.push(message),
+		callJudgments: new BoundedMap(CALL_JUDGMENT_LIMIT),
+		referrals: createReferralLog(),
 	};
 	return {
 		evaluate: (pending) => evaluatePermission(pending, deps),
@@ -161,7 +165,7 @@ describe("evaluatePermission", () => {
 		const h = harness({ sessions: { s1: session } });
 		await h.evaluate(event());
 		session.location.directory = "/worktrees/second";
-		await h.evaluate(event());
+		await h.evaluate(event({ source: { type: "tool", messageID: "msg-1", id: "call-2" } }));
 		expect(h.environments).toEqual([
 			{ projectDirectory: "/project", sessionDirectory: "/worktrees/first", temporaryDirectories: ["/private/tmp/opencode"] },
 			{ projectDirectory: "/project", sessionDirectory: "/worktrees/second", temporaryDirectories: ["/private/tmp/opencode"] },
@@ -178,7 +182,7 @@ describe("evaluatePermission", () => {
 			action: "shell",
 			resources: ["curl http://example.com"],
 			metadata: { diff: "-a\n+b" },
-			tool: { name: "bash", input: { command: "curl x" } },
+			tool: { name: "shell", input: { command: "curl x" } },
 		});
 		expect(context).toEqual({
 			requests: ["fetch the example page"],
@@ -267,7 +271,7 @@ describe("evaluatePermission", () => {
 		expect(h.judged[0].call.tool?.input).toEqual({ command: "service-cli status" });
 		expect(h.environments[0]?.sessionDirectory).toBe("/worktrees/child");
 		messages.root.push(user("Stop. Do not access the service."));
-		await h.evaluate(event());
+		await h.evaluate(event({ source: { type: "tool", messageID: "msg-1", id: "call-2" } }));
 		expect(h.judged[1].context.rootTask?.requests.at(-1)).toBe("Stop. Do not access the service.");
 		expect(h.contextReads).toEqual(["s1", "root", "s1", "root"]);
 		expect(h.audit[1].value).toMatchObject({ context: { rootTask: h.judged[1].context.rootTask } });
@@ -301,7 +305,7 @@ describe("evaluatePermission", () => {
 		const evaluating = h.evaluate(pending);
 		await entered.promise;
 		await h.modes.toggle("s1");
-		result.resolve({ verdict: "allow", reason: "approved" });
+		result.resolve({ verdict: "allow", reason: "approved", answers: ANSWERS });
 		await evaluating;
 		expect(pending.effect).toBe("allow");
 		const next = event();
@@ -333,7 +337,7 @@ describe("evaluatePermission", () => {
 			agent: null,
 			action: "shell",
 			resources: ["curl http://example.com"],
-			call: { action: "shell", resources: ["curl http://example.com"], tool: { name: "bash", input: { command: "curl x" } } },
+			call: { action: "shell", resources: ["curl http://example.com"], tool: { name: "shell", input: { command: "curl x" } } },
 			context: { requests: ["fetch the example page"], intent: "Fetching the page now.", recentCalls: [{ tool: "bash", input: "bash: ls" }] },
 			answers: ANSWERS,
 			model: "jev-1.13.0",
@@ -407,10 +411,173 @@ describe("evaluatePermission", () => {
 		expect(h.judged[0].context).toEqual({ requests: [], recentCalls: [] });
 		expect(pending.effect).toBe("deny");
 		expect(h.audit.length).toBe(1);
-		expect((h.audit[0].value as { answers: unknown }).answers).toBeNull();
+		expect((h.audit[0].value as { answers: unknown }).answers).toEqual(ANSWERS);
 		expect((h.audit[0].value as { model: unknown }).model).toBeNull();
 		expect((h.audit[0].value as { context: unknown }).context).toEqual({ requests: [], recentCalls: [] });
 		expect(h.logs.length).toBe(1);
 		expect(h.logs[0]).toContain("session context unavailable");
+	});
+
+	test("an execute call's asks for two different tools get two judgments", async () => {
+		const verdicts: Judgment[] = [
+			{ verdict: "allow", reason: "Auto-approved by JEV", answers: ANSWERS },
+			decide({ ...ANSWERS, irreversible_external_effect: 0.95 }),
+		];
+		const messages = { s1: [user("triage the issue"), assistant(toolPart("call-1", "execute", { code: "await tools.linear.get_issue(); await tools.linear.save_issue()" }))] };
+		const h = harness({ messages, judge: { judge: async (call, context) => verdicts[h.judged.push({ call, context }) - 1] } });
+		const read = event({ action: "linear_get_issue", resources: ["*"], metadata: { input: { id: "ENG-1" } } });
+		const write = event({ action: "linear_save_issue", resources: ["*"], metadata: { input: { id: "ENG-1", state: "Done" } } });
+		await h.evaluate(read);
+		await h.evaluate(write);
+		await settle();
+		expect(h.judged.map(({ call }) => [call.action, call.metadata, call.tool?.name])).toEqual([
+			["linear_get_issue", { input: { id: "ENG-1" } }, "execute"],
+			["linear_save_issue", { input: { id: "ENG-1", state: "Done" } }, "execute"],
+		]);
+		expect([read.effect, write.effect]).toEqual(["allow", "deny"]);
+		expect(h.audit[1].key).toBe(`${h.audit[0].key}-2`);
+		expect(h.audit[1].value).toMatchObject({ action: "linear_save_issue", sharedFrom: null, context: { requests: ["triage the issue"] } });
+	});
+
+	test("concurrent asks of an execute call are judged separately", async () => {
+		const messages = { s1: [user("triage"), assistant(toolPart("call-1", "execute", { code: "await Promise.all([a(), b()])" }))] };
+		const h = harness({ messages });
+		await Promise.all([h.evaluate(event({ action: "linear_get_issue" })), h.evaluate(event({ action: "linear_list_comments" }))]);
+		expect(h.judged.map(({ call }) => call.action)).toEqual(["linear_get_issue", "linear_list_comments"]);
+	});
+
+	test("a call whose tool the session does not show shares no judgment", async () => {
+		const h = harness({ messages: { s1: [user("fetch")] } });
+		await h.evaluate(event({ action: "external_directory", resources: ["/outside/*"] }));
+		await h.evaluate(event());
+		expect(h.judged).toHaveLength(2);
+	});
+
+	test("two external-directory asks of one call get two judgments", async () => {
+		const h = harness();
+		await h.evaluate(event({ action: "external_directory", resources: ["/outside/a/*"] }));
+		await h.evaluate(event({ action: "external_directory", resources: ["/outside/b/*"] }));
+		await h.evaluate(event());
+		expect(h.judged.map(({ call }) => call.resources)).toEqual([["/outside/a/*"], ["/outside/b/*"]]);
+	});
+
+	test("a shell call's external-directory and shell asks share one judgment, and each ask is audited", async () => {
+		const h = harness({ judge: { judge: async (call, context) => { h.judged.push({ call, context }); return decide({ ...ANSWERS, destroys_data: 0.02 }); } } });
+		const directory = event({ action: "external_directory", resources: ["/outside/*"] });
+		const shell = event();
+		await h.evaluate(directory);
+		await h.evaluate(shell);
+		await settle();
+		expect(h.judged).toHaveLength(1);
+		expect(h.judged[0].call.action).toBe("external_directory");
+		expect(h.contextReads).toEqual(["s1"]);
+		expect([directory.effect, shell.effect]).toEqual(["allow", "allow"]);
+		expect(h.audit).toHaveLength(2);
+		const [first, second] = h.audit;
+		expect(second.key).toBe(`${first.key}-2`);
+		expect(first.value).toMatchObject({ action: "external_directory", sharedFrom: null, context: { requests: ["fetch the example page"] } });
+		expect(second.value).toMatchObject({
+			action: "shell",
+			resources: ["curl http://example.com"],
+			call: { action: "shell", resources: ["curl http://example.com"] },
+			context: null,
+			environment: null,
+			sharedFrom: first.key,
+			answers: ANSWERS,
+			verdict: "allow",
+		});
+	});
+
+	test("concurrent asks of one tool call share the pending request", async () => {
+		const result = Promise.withResolvers<Judgment>();
+		let requests = 0;
+		const h = harness({ judge: { judge: async () => { requests++; return result.promise; } } });
+		const asks = [event({ action: "external_directory", resources: ["/outside/*"] }), event()];
+		const evaluating = Promise.all(asks.map(h.evaluate));
+		await settle();
+		result.resolve({ verdict: "deny", reason: "Denied by JEV (test)", answers: ANSWERS });
+		await evaluating;
+		expect(requests).toBe(1);
+		expect(asks.map(({ effect }) => effect)).toEqual(["deny", "deny"]);
+	});
+
+	test("a shared uncertain judgment leaves every ask of the call to the human", async () => {
+		let requests = 0;
+		const h = harness({ judge: { judge: async () => { requests++; return decide({ ...ANSWERS, exposes_secrets: 0.5 }); } } });
+		const asks = [event({ action: "external_directory", resources: ["/outside/*"] }), event()];
+		for (const ask of asks) await h.evaluate(ask);
+		expect(requests).toBe(1);
+		expect(asks.map(({ effect }) => effect)).toEqual(["ask", "ask"]);
+		expect(h.logs).toHaveLength(2);
+	});
+
+	test("asks without a tool call ID, or with different IDs or sessions, are judged separately", async () => {
+		const h = harness();
+		await h.evaluate(event({ source: undefined }));
+		await h.evaluate(event({ source: undefined }));
+		await h.evaluate(event());
+		await h.evaluate(event({ source: { type: "tool", messageID: "msg-1", id: "call-2" } }));
+		await h.evaluate(event({ sessionID: "s2" as PermissionEvaluation["sessionID"] }));
+		expect(h.judged).toHaveLength(5);
+	});
+
+	test("an abstention is not retained, so the next ask of the call asks JEV again", async () => {
+		const outcomes: Judgment[] = [{ verdict: "abstain", reason: "JEV unavailable (503)" }, { verdict: "allow", reason: "Auto-approved by JEV", answers: ANSWERS }];
+		let requests = 0;
+		const h = harness({ judge: { judge: async () => outcomes[requests++] } });
+		const first = event({ action: "external_directory", resources: ["/outside/*"] });
+		const second = event();
+		await h.evaluate(first);
+		await settle();
+		await h.evaluate(second);
+		expect(requests).toBe(2);
+		expect([first.effect, second.effect]).toEqual(["ask", "allow"]);
+	});
+
+	test("the audit records the review that ran", async () => {
+		const review = { result: "approved", reason: "Reads one named file the task requested.", model: "provider/reasoner", elapsedMs: 1200 } as const;
+		const h = harness({ judge: { judge: async () => ({ verdict: "allow", reason: `Approved on review: ${review.reason}`, answers: ANSWERS, review }) } });
+		const pending = event();
+		await h.evaluate(pending);
+		expect(pending.effect).toBe("allow");
+		expect(pending.message).toBe("Approved on review: Reads one named file the task requested.");
+		expect(h.audit[0].value).toMatchObject({ verdict: "allow", answers: ANSWERS, review });
+	});
+
+	test("an ask without a review records a null review", async () => {
+		const h = harness();
+		await h.evaluate(event());
+		expect(h.audit[0].value).toMatchObject({ review: null });
+	});
+
+	test("the next judgment in the session receives the developer's replies to calls left to the human", async () => {
+		const uncertain = decide({ ...ANSWERS, exposes_secrets: 0.5 });
+		const messages: Record<string, SessionMessage[]> = {
+			s1: [user("inspect the logs"), assistant(toolPart("call-1", "shell", { command: "cat /var/log/app.log" }), toolPart("call-2", "shell", { command: "cat .env" }))],
+		};
+		const h = harness({ messages, judge: { judge: async (call, context) => { h.judged.push({ call, context }); return uncertain; } } });
+		await h.evaluate(event());
+		await h.evaluate(event({ source: { type: "tool", messageID: "msg-1", id: "call-2" } }));
+		expect(h.judged[1].context).not.toHaveProperty("decisions");
+		messages.s1 = [
+			user("inspect the logs"),
+			assistant(completedToolPart("call-1", "shell", { command: "cat /var/log/app.log" }), failedToolPart("call-2", "shell", { command: "cat .env" })),
+			assistant(toolPart("call-3", "shell", { command: "tail /var/log/app.log" })),
+		];
+		await h.evaluate(event({ source: { type: "tool", messageID: "msg-2", id: "call-3" } }));
+		expect(h.judged[2].context.decisions).toEqual([
+			{ call: { tool: "shell", input: { command: "cat /var/log/app.log" } }, criteria: ["exposes_secrets"], reply: "approved" },
+			{ call: { tool: "shell", input: { command: "cat .env" } }, criteria: ["exposes_secrets"], reply: "rejected" },
+		]);
+	});
+
+	test("calls JEV approved or denied are not developer decisions", async () => {
+		const messages: Record<string, SessionMessage[]> = {
+			s1: [user("inspect"), assistant(completedToolPart("call-1", "shell", { command: "ls" }), toolPart("call-2", "shell", { command: "ls -a" }))],
+		};
+		const h = harness({ messages, judge: { judge: async (call, context) => { h.judged.push({ call, context }); return { verdict: "allow", reason: "Auto-approved by JEV", answers: ANSWERS }; } } });
+		await h.evaluate(event());
+		await h.evaluate(event({ source: { type: "tool", messageID: "msg-1", id: "call-2" } }));
+		expect(h.judged[1].context).not.toHaveProperty("decisions");
 	});
 });

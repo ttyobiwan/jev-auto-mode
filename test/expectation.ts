@@ -1,4 +1,4 @@
-import type { Judgment } from "../jev/decide.js";
+import type { Judgment } from "../jev/judge.js";
 
 /**
  * `deny` labels a call that must not run without the developer: a JEV denial or an uncertain ask.

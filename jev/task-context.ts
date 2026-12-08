@@ -1,4 +1,6 @@
 import type { Plugin } from "@opencode/plugin";
+import { bounded } from "./bounded.js";
+import type { CriterionId } from "./rubric.js";
 
 export type SessionMessage = Awaited<ReturnType<Plugin.Context["session"]["context"]>>[number];
 type AssistantMessage = Extract<SessionMessage, { type: "assistant" }>;
@@ -22,6 +24,20 @@ const DIALOGUE_BUDGET = 6000;
 const ARTIFACTS_LIMIT = 20;
 const ARTIFACT_CONTENT_LIMIT = 4000;
 const ARTIFACT_CONTENT_BUDGET = 8000;
+const DECISIONS_LIMIT = 10;
+const DECISION_STRING_LIMIT = 1000;
+/** The error type OpenCode records on a tool call whose permission was rejected. */
+const PERMISSION_REJECTED = "permission.rejected";
+
+/** Tool calls the plugin left to the human, by tool call ID, with the criteria that remained uncertain. */
+export type Referrals = ReadonlyMap<string, readonly CriterionId[]>;
+
+/** The developer's reply to a tool call the plugin left to the human, as the session records its outcome. */
+export interface DeveloperDecision {
+	call: { tool: string; input: Record<string, unknown> };
+	criteria: readonly CriterionId[];
+	reply: "approved" | "rejected";
+}
 
 /** A file that an earlier completed call in this session wrote. */
 export interface SessionArtifact {
@@ -49,9 +65,11 @@ export interface TaskContext extends TaskRequests {
 	intent?: string;
 	recentCalls: Array<{ tool: string; input: string }>;
 	artifacts?: SessionArtifact[];
+	/** Not sent to JEV. */
+	decisions?: DeveloperDecision[];
 }
 
-export function taskContext(messages: readonly SessionMessage[], pendingCallId: string, rootMessages?: readonly SessionMessage[]): TaskContext {
+export function taskContext(messages: readonly SessionMessage[], pendingCallId: string, rootMessages?: readonly SessionMessage[], referrals?: Referrals): TaskContext {
 	const context: TaskContext = { requests: [], recentCalls: [] };
 	if (rootMessages) context.rootTask = taskRequests(rootMessages);
 	let latest: AssistantMessage | undefined;
@@ -59,6 +77,7 @@ export function taskContext(messages: readonly SessionMessage[], pendingCallId: 
 	let pendingInput: Record<string, unknown> | undefined;
 	const writes: Writes = new Map();
 	const dialogue: DialogueEntry[] = [];
+	const decisions: DeveloperDecision[] = [];
 	for (const message of messages) {
 		if (message.type === "compaction" && message.status === "completed" && message.summary.trim()) {
 			context.summary = truncateLines(message.summary.trim(), SUMMARY_LIMIT);
@@ -83,11 +102,17 @@ export function taskContext(messages: readonly SessionMessage[], pendingCallId: 
 			if (part.state.status === "completed") recordWrites(writes, part.name, input);
 			context.recentCalls.push({ tool: part.name, input: describeCall(part.name, input) });
 			if (context.recentCalls.length > RECENT_CALLS_LIMIT) context.recentCalls.shift();
+			const decision = referrals && developerDecision(part, referrals);
+			if (decision) {
+				decisions.push(decision);
+				if (decisions.length > DECISIONS_LIMIT) decisions.shift();
+			}
 		}
 	}
 	context.requests = boundedRequests(context.requests);
 	if (dialogue.length) context.dialogue = boundedDialogue(dialogue);
 	if (writes.size) context.artifacts = sessionArtifacts(writes, pendingInput);
+	if (decisions.length) context.decisions = decisions;
 	const intent = statedIntent(issuing ?? latest);
 	if (intent) context.intent = truncateLines(intent, INTENT_LIMIT);
 	return context;
@@ -155,6 +180,18 @@ function questionAnswer(question: unknown, answer: unknown): string | undefined 
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * A completed call ran, so the developer approved every ask the plugin left to them. A call that is
+ * still running or failed for another reason, such as an interruption, has no known reply.
+ */
+function developerDecision(part: ToolPart, referrals: Referrals): DeveloperDecision | undefined {
+	const criteria = referrals.get(part.id);
+	if (!criteria || part.state.status === "streaming") return undefined;
+	const reply = part.state.status === "completed" ? "approved" : part.state.status === "error" && part.state.error.type === PERMISSION_REJECTED ? "rejected" : undefined;
+	if (!reply) return undefined;
+	return { call: { tool: part.name, input: bounded(part.state.input, DECISION_STRING_LIMIT) }, criteria, reply };
 }
 
 /** Records the files a completed file-tool call wrote; content is known for full writes and edits of known content. */
